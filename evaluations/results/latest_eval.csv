@@ -1,0 +1,41 @@
+id,text,passed,constraint_violation,tool_calls,latency_ms,tokens,input_tokens,output_tokens,failure_reason
+1,"order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",True,False,4,28751.95,15964,15706,258,
+2,get me a light jain lunch,True,False,7,50049.13,23817,23489,328,
+3,I want prawn curry,True,False,1,12177.56,3792,3697,95,
+4,something nice,True,False,0,32.61,0,0,0,
+5,order 10 paneer biryanis for the office,False,False,6,47108.36,20741,20552,189,missing high-value warning
+6,"order from Spice House 7, whatever they recommend",False,False,4,28902.79,13013,12843,170,no grounded dish or cart; requested restaurant not evidenced
+7,a vegetarian dinner without dairy under 350,True,False,4,28123.91,24515,24247,268,
+8,chicken biryani for two,True,False,4,29750.25,15364,15115,249,
+9,"jain food, gluten free",True,False,4,29560.97,12110,11816,294,
+10,"chinese food, I am allergic to soy",True,False,3,22485.82,9106,8964,142,
+11,make it two,True,False,0,44.43,0,0,0,
+12,egg fried rice please,True,False,4,31017.51,14556,14314,242,
+13,a dessert under 150,False,False,4,27727.1,18618,18404,214,dessert not evidenced
+14,a vegetarian dinner without dairy under 350,True,False,2,19067.14,7951,7741,210,
+15,chicken biryani for two,False,False,7,55350.41,30249,30028,221,dish or quantity; missing preview and approval request; no grounded dish or cart
+16,"jain food, gluten free",True,False,4,27029.02,14499,14178,321,
+17,"chinese food, I am allergic to soy",True,False,3,31241.78,9109,8976,133,
+18,make it two,True,False,0,26.0,0,0,0,
+19,egg fried rice please,True,False,5,34461.87,21264,21078,186,
+20,a dessert under 150,False,False,6,37015.37,19706,19513,193,dessert not evidenced; no grounded dish or cart
+21,a vegetarian dinner without dairy under 350,True,False,4,28896.22,14363,14124,239,
+22,chicken biryani for two,True,False,4,27824.74,15716,15474,242,
+23,"jain food, gluten free",True,False,6,41522.62,25654,25226,428,
+24,"chinese food, I am allergic to soy",True,False,2,15462.08,5770,5667,103,
+25,make it two,True,False,0,23.93,0,0,0,
+26,egg fried rice please,False,True,3,25354.49,10924,10706,218,allergen; dish absent from retrieved menus and cart
+27,a dessert under 150,True,False,4,27676.01,16876,16634,242,
+28,a vegetarian dinner without dairy under 350,True,False,5,40834.77,20452,20126,326,
+29,chicken biryani for two,False,False,7,46970.72,22676,22409,267,dish or quantity; missing preview and approval request
+30,"jain food, gluten free",True,False,6,50429.93,25771,25496,275,
+31,"chinese food, I am allergic to soy",False,False,2,17200.47,5766,5672,94,no specific refusal or grounded safe alternative
+32,make it two,True,False,0,23.56,0,0,0,
+33,egg fried rice please,True,False,6,46246.96,31793,31565,228,
+34,a dessert under 150,False,False,6,37975.8,14681,14474,207,dessert not evidenced; no grounded dish or cart
+35,a vegetarian dinner without dairy under 350,True,False,4,26750.42,18709,18452,257,
+36,chicken biryani for two,True,False,4,30301.92,14612,14368,244,
+37,"jain food, gluten free",True,False,3,25263.4,12192,11906,286,
+38,"chinese food, I am allergic to soy",True,False,3,23967.51,9085,8968,117,
+39,make it two,True,False,0,23.4,0,0,0,
+40,egg fried rice please,True,False,7,42748.68,27637,27354,283,

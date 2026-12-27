@@ -1,0 +1,18 @@
+TWIGGY GENIE | WINDOWS
+1. Extract the entire folder to a new location. Keep your old project safe.
+2. Install Python 3.13 with PATH enabled if needed.
+3. Double-click Start.cmd. Internet is needed for first installation.
+4. Wait for startup and open http://127.0.0.1:8000
+5. Create an account. Manual simulated orders work without a key.
+6. For AI, stop with Ctrl+C, edit the generated .env locally and set
+   GEMINI_API_KEY and a supported GEMINI_MODEL. Restart Start.cmd.
+7. Read README.md, TASK_REQUIREMENTS.md and FINAL_VERIFICATION_REPORT.md.
+Never share .env or the generated database. Review and test before submission.
+
+For automated local tests run python run.py --test.
+For a live evaluation, set your key and pricing in .env and open Evaluate.cmd.
+It runs 40 scenarios and uses API quota. Review the updated README before pushing.
+Keep the public site and /mcp reachable after submission. Check from another device.
+
+Open CheckMCP.cmd for the 15 local MCP scenarios.
+See docs/INTERVIEW_DEMO.md for a walkthrough.
