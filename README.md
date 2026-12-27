@@ -6,6 +6,22 @@ A simulated food-ordering service for the AccioJob India AI Open. One FastAPI ap
 - **GitHub Repository**: https://github.com/Tamilselvan-14/twiggy-genie
 - **Public MCP Endpoint**: `https://twiggy-genie-gfdi.onrender.com/mcp` (Streamable HTTP + Bearer token from `POST /api/eval/token`)
 
+## Feature status
+
+| Area | Status |
+|---|---|
+| Auth + profile (diet, allergens, budget, city) | Done |
+| Commerce API (search, menu, cart, preview, order lifecycle simulator) | Done |
+| MCP server at `/mcp` (official SDK, Streamable HTTP, bearer auth) | Done — 8 required tools plus extra `update_cart_item` for quantity edits |
+| `POST /api/eval/token` fresh isolated eval user | Done |
+| Genie agent (LangGraph + Gemini, Groq fallback) | Done — needs provider key in env |
+| Guardrails in code (allergen/diet/budget/closed/confirmation ID/high-value) | Done |
+| Evals (40 intents) | Done — honest latest result below; re-run after changes |
+| Streaming chat + tool traces, live tracking | Done |
+| Voice, group orders, weather/time suggestions | Bonus, partial |
+
+Test login: there are no shared credentials. Create an account in the UI with a fresh test email, or get an isolated token from `POST /api/eval/token` (see MCP section below).
+
 ## What to try
 
 - Open the cart and choose **Compare alternatives**. Review the price difference, spice, rating and allergen labels before replacing the full quantity. Failed replacements leave the original cart intact.
