@@ -160,6 +160,119 @@ def _extract_reply_text(content: Any) -> str:
     return str(content or "").strip()
 
 
+async def _deterministic_search_recovery(
+    client: GenieMCPClient,
+    user_profile: Dict[str, Any],
+    active_budget: int,
+    user_message: str,
+) -> Optional[Dict[str, Any]]:
+    """Recover using verified MCP search_restaurants + get_menu when providers are rate-limited."""
+    text = user_message.casefold()
+    spice_min = 3 if re.search(r"\b(spicy|hot|teekha|kaaram)\b", text) else None
+    eta_m = re.search(r"\b(\d{1,3})\s*min(?:ute)?s?\b", text)
+    max_eta = int(eta_m.group(1)) if eta_m else None
+    cuisine = None
+    for c in ("South Indian", "North Indian", "Chinese", "Street Food", "Seafood", "Healthy", "Desserts", "Biryani"):
+        if c.lower() in text:
+            cuisine = c
+            break
+    query = None
+    for q in ("dosa", "biryani", "paneer", "idli", "noodles", "fried rice", "curry", "gulab jamun", "thali"):
+        if q in text:
+            query = q
+            break
+
+    # Only recover when the request expresses at least one concrete food/filter cue.
+    has_budget = bool(re.search(r"\b(under|below|max|within|budget)\b|₹", text))
+    if not any([spice_min, max_eta, cuisine, query, has_budget]):
+        return None
+
+    search_args: Dict[str, Any] = {
+        "city": user_profile.get("city", "Bengaluru"),
+        "max_price": active_budget,
+        "limit": 5,
+    }
+    if max_eta:
+        search_args["max_eta"] = max_eta
+    if spice_min:
+        search_args["spice_min"] = spice_min
+    if cuisine:
+        search_args["cuisine"] = cuisine
+    if query:
+        search_args["query"] = query
+
+    traces: List[Dict[str, Any]] = []
+    try:
+        s_out = await client.call_tool("search_restaurants", search_args)
+    except Exception:
+        return None
+    if not isinstance(s_out, dict) or not s_out.get("ok"):
+        return None
+    traces.append({"tool": "search_restaurants", "args": search_args, "ok": True, "duration_ms": s_out.get("_duration_ms")})
+    rests = [r for r in (s_out.get("restaurants") or []) if r.get("is_open", True)]
+    if not rests:
+        return None
+
+    verified_dishes: Dict[str, Dict[str, Any]] = {}
+    for rest in rests[:2]:
+        m_args: Dict[str, Any] = {"restaurant_id": rest["id"], "max_price": active_budget}
+        if spice_min:
+            m_args["spice_min"] = spice_min
+        if query:
+            m_args["query"] = query
+        m_out = await client.call_tool("get_menu", m_args)
+        if isinstance(m_out, dict) and m_out.get("ok"):
+            traces.append({
+                "tool": "get_menu",
+                "args": m_args,
+                "ok": True,
+                "duration_ms": m_out.get("_duration_ms"),
+                "dish_ids": [d["id"] for d in m_out.get("dishes", [])],
+            })
+            for d in m_out.get("dishes", []):
+                entry = dict(d)
+                entry.setdefault("restaurant_name", rest.get("name"))
+                verified_dishes[d["id"]] = entry
+        if verified_dishes:
+            break
+
+    safe_pool = _safe_dishes_from_menus(verified_dishes, user_profile, active_budget)
+    if not safe_pool:
+        return None
+
+    if re.search(r"^\s*(?:order|get me|buy)\b", text):
+        top = safe_pool[0]
+        add_out = await client.call_tool("add_to_cart", {"dish_id": top["id"], "quantity": 1, "budget_override": active_budget})
+        traces.append({"tool": "add_to_cart", "args": {"dish_id": top["id"], "quantity": 1}, "ok": bool(add_out.get("ok")), "duration_ms": add_out.get("_duration_ms")})
+        if add_out.get("ok"):
+            prev_out = await client.call_tool("preview_order", {"budget_override": active_budget})
+            traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")), "duration_ms": prev_out.get("_duration_ms")})
+            if prev_out.get("ok"):
+                prev = prev_out["preview"]
+                lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+                reply_text = f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no."
+                if prev["total_amount"] > 2000:
+                    reply_text += " Above ₹2,000, a second confirmation is required."
+                return {
+                    "pending": {"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                    "reply": reply_text,
+                    "tool_traces": traces,
+                    "usage": {"last_provider": "deterministic", "execution_mode": "deterministic_recovery", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                }
+
+    options = "\n".join(
+        f"- {d['name']} ({d['id']}) — ₹{d['price']}"
+        + (f" from {d['restaurant_name']}" if d.get("restaurant_name") else "")
+        for d in safe_pool[:3]
+    )
+    return {
+        "pending": None,
+        "reply": f"Here are verified safe options matching your profile and ₹{active_budget} budget:\n{options}\nWould you like me to add one of these to your cart?",
+        "tool_traces": traces,
+        "usage": {"last_provider": "deterministic", "execution_mode": "deterministic_recovery", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    }
+
+
 def format_llm_error(exc: Exception) -> str:
     raw = str(exc)
     # Redact any accidental API key pattern
@@ -652,7 +765,11 @@ async def run_genie_turn(
             )
             last_exc = None
             break
-        except GenieAgentError:
+        except GenieAgentError as exc:
+            if not final_state and "invalid or unauthorized" not in str(exc).lower():
+                recovered = await _deterministic_search_recovery(mcp_client, user_profile, active_budget, user_message)
+                if recovered is not None:
+                    return recovered
             raise
         except Exception as exc:
             last_exc = exc

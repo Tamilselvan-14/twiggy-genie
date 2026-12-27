@@ -409,3 +409,48 @@ async def test_preview_stops_graph_without_extra_llm_call(monkeypatch):
     assert llm_calls["n"] == 1
     assert res["pending"]["id"] == "conf-fast"
     assert "Reply yes or no" in res["reply"]
+
+
+async def test_both_providers_429_recovers_deterministically_for_explicit_search(monkeypatch):
+    class Gemini:
+        def __init__(self, **kwargs):
+            pass
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            raise RuntimeError("429 Too Many Requests")
+
+    async def fake_groq(*args, **kwargs):
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+
+    async def fake_mcp(self, name, args):
+        if name == "search_restaurants":
+            return {"ok": True, "restaurants": [{"id": "R001", "name": "Chaat Hub 1", "is_open": True}]}
+        if name == "get_menu":
+            return {
+                "ok": True,
+                "restaurant": {"id": "R001", "name": "Chaat Hub 1"},
+                "dishes": [
+                    {"id": "D0001", "name": "Mysore Masala Dosa", "price": 228, "veg_type": "veg", "jain_friendly": False, "allergens": []}
+                ],
+            }
+        return {"ok": False}
+
+    monkeypatch.setattr(graph, "get_settings", lambda: _settings())
+    monkeypatch.setattr(graph, "ChatGoogleGenerativeAI", Gemini)
+    monkeypatch.setattr(graph.groq_backup, "complete", fake_groq)
+    monkeypatch.setattr(graph.GenieMCPClient, "call_tool", fake_mcp)
+
+    res = await graph.run_genie_turn(
+        "tok",
+        {"city": "Bengaluru", "diet": "veg", "allergens": ["peanut"]},
+        300,
+        [],
+        "Spicy food under ₹300 in 30 minutes",
+    )
+    assert res["usage"]["execution_mode"] == "deterministic_recovery"
+    assert "D0001" in res["reply"]
+    assert "₹228" in res["reply"]
