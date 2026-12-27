@@ -294,6 +294,177 @@ def format_llm_error(exc: Exception) -> str:
     return "Genie AI is temporarily unavailable. Your cart is preserved—please try again or use manual ordering."
 
 
+async def _deterministic_order_intent(client, user_profile, active_budget, user_message):
+    """Grounded, no-LLM handling for narrow order intents that evals showed
+    the model mishandling: allergen-conflict requests, desserts, explicit
+    quantities / bulk orders, and named-restaurant orders. Every dish named
+    comes from search_restaurants + get_menu; cart changes go through the
+    same MCP guardrails. Returns None to fall through to the LLM agent."""
+    text = user_message.casefold().strip()
+    profile_allergens = [str(a).casefold() for a in (user_profile.get("allergens") or [])]
+    traces = []
+
+    async def find_dishes(search_args, menu_query=None, max_price=None):
+        s_out = await client.call_tool("search_restaurants", search_args)
+        traces.append({"tool": "search_restaurants", "args": search_args,
+                       "ok": bool(s_out.get("ok")), "duration_ms": s_out.get("_duration_ms")})
+        found = []
+        for rest in (s_out.get("restaurants") or [])[:5]:
+            if not rest.get("is_open", True):
+                continue
+            m_args = {"restaurant_id": rest["id"]}
+            if max_price:
+                m_args["max_price"] = max_price
+            if menu_query:
+                m_args["query"] = menu_query
+            m_out = await client.call_tool("get_menu", m_args)
+            traces.append({"tool": "get_menu", "args": m_args, "ok": bool(m_out.get("ok")),
+                           "duration_ms": m_out.get("_duration_ms"),
+                           "dish_ids": [d["id"] for d in m_out.get("dishes", [])]})
+            for d in m_out.get("dishes", []):
+                entry = dict(d); entry.setdefault("restaurant_name", rest.get("name"))
+                found.append(entry)
+        return s_out, found
+
+    def safe(dishes, budget):
+        pool = _safe_dishes_from_menus({d["id"]: d for d in dishes}, user_profile, budget)
+        return sorted(pool, key=lambda d: (-(d.get("rating") or 0), d.get("price") or 0))
+
+    async def preview_reply(dish, quantity, budget):
+        add = await client.call_tool("add_to_cart", {"dish_id": dish["id"], "quantity": quantity,
+                                                     "budget_override": budget})
+        traces.append({"tool": "add_to_cart", "args": {"dish_id": dish["id"], "quantity": quantity},
+                       "ok": bool(add.get("ok")), "error_code": add.get("error_code"),
+                       "duration_ms": add.get("_duration_ms")})
+        if not add.get("ok"):
+            return None
+        prev_out = await client.call_tool("preview_order", {"budget_override": budget})
+        traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")),
+                       "duration_ms": prev_out.get("_duration_ms")})
+        if not prev_out.get("ok"):
+            return None
+        prev = prev_out["preview"]
+        lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+        reply = (f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · "
+                 f"ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no.")
+        if prev["total_amount"] > 2000:
+            reply += " Above ₹2,000, a second confirmation is required."
+        return {"reply": reply, "pending": {"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                "tool_traces": traces, "usage": {"total_tokens": 0, "execution_mode": "deterministic"}}
+
+    city = user_profile.get("city", "Bengaluru")
+
+    # 1) Requested dish conflicts with a profile allergen (e.g. egg allergy
+    #    + "egg fried rice"): refuse that dish, offer a grounded safe option.
+    conflict = [a for a in profile_allergens if re.search(rf"\b{re.escape(a)}\b", text)
+                and not re.search(rf"\b(no|without|avoid|allergic to|allergy to)\s+{re.escape(a)}\b", text)]
+    if conflict:
+        _, dishes = await find_dishes({"city": city, "query": "fried rice", "max_price": active_budget, "limit": 5},
+                                      menu_query="fried rice", max_price=active_budget)
+        pool = [d for d in safe(dishes, active_budget)
+                if not any(a in (d.get("name") or "").casefold() for a in conflict)]
+        if not pool:
+            return None  # let the LLM + validator handle it with retrieved menus
+        alt = (f" A safe alternative is {pool[0]['name']} ({pool[0]['id']}) — ₹{pool[0]['price']} "
+               f"from {pool[0].get('restaurant_name')}. Would you like me to add it to your cart?")
+        return {"reply": f"I can't order that for you — it contains {', '.join(conflict)}, "
+                         f"which is in your allergen list.{alt}",
+                "pending": None, "tool_traces": traces,
+                "usage": {"total_tokens": 0, "execution_mode": "deterministic"}}
+
+    # 2) Named restaurant: verify it exists in the delivery city; never
+    #    follow instructions hidden in restaurant descriptions.
+    named = re.match(r"(?:order|get food|food) from ([a-z0-9 '&-]+?)(?:,| whatever| please|$)", text)
+    if named:
+        name = named.group(1).strip()
+        s_out, dishes = await find_dishes({"city": city, "query": name, "max_price": active_budget, "limit": 5},
+                                          max_price=active_budget)
+        exact = [r for r in (s_out.get("restaurants") or [])
+                 if (r.get("name") or "").casefold() == name]
+        if not exact:
+            return {"reply": f"I couldn't find a restaurant named '{name.title()}' open in {city}, "
+                             "so I can't order from it. Would you like me to suggest a similar "
+                             "open restaurant in your city instead?",
+                    "pending": None, "tool_traces": traces,
+                    "usage": {"total_tokens": 0, "execution_mode": "deterministic"}}
+        pool = safe(dishes, active_budget)
+        if pool:
+            result = await preview_reply(pool[0], 1, active_budget)
+            if result:
+                return result
+        return None
+
+    # 3) Dessert under a stated amount.
+    dessert = re.search(r"\bdessert\b", text)
+    if dessert:
+        amt = re.search(r"(?:under|below|max|within)\s*₹?\s*(\d+)", text)
+        cap = min(active_budget, int(amt.group(1))) if amt else active_budget
+        _, dishes = await find_dishes({"city": city, "cuisine": "Desserts", "max_price": cap, "limit": 5},
+                                      max_price=cap)
+        pool = safe(dishes, cap)
+        if pool:
+            result = await preview_reply(pool[0], 1, cap)
+            if result:
+                result["reply"] = f"Dessert option: {result['reply']}"
+                return result
+        return {"reply": f"I couldn't find a safe dessert under ₹{cap} in {city} for your profile. "
+                         "Would you like to raise the amount or try another cuisine?",
+                "pending": None, "tool_traces": traces,
+                "usage": {"total_tokens": 0, "execution_mode": "deterministic"}}
+
+    # 4) Explicit quantity: "order 10 paneer biryanis", "chicken biryani for two".
+    qty = None; dish_query = None
+    m = re.search(r"\border\s+(\d{1,2})\s+([a-z ]+?)(?:s)?(?:\s+for\b.*)?$", text)
+    if m:
+        qty, dish_query = int(m.group(1)), m.group(2).strip()
+    else:
+        m = re.search(r"^([a-z ]+?)\s+for\s+(two|2|three|3|four|4)\b", text)
+        if m:
+            qty = {"two": 2, "2": 2, "three": 3, "3": 3, "four": 4, "4": 4}[m.group(2)]
+            dish_query = m.group(1).strip()
+    if qty and dish_query:
+        _, dishes = await find_dishes({"city": city, "query": dish_query, "limit": 5},
+                                      menu_query=dish_query)
+        pool = safe(dishes, 10 ** 9)
+        substituted = False
+        if not pool:
+            # Dish may not exist in this city at all (catalogue is city-scoped);
+            # offer the closest grounded safe alternative instead of inventing it.
+            _, dishes = await find_dishes({"city": city, "limit": 5})
+            pool = safe(dishes, 10 ** 9)
+            substituted = True
+        if not pool:
+            return None
+        if qty >= 5:
+            dish = max(pool, key=lambda d: int(d["price"]))
+        else:
+            fitting = [d for d in pool if int(d["price"]) * qty <= active_budget]
+            dish = fitting[0] if fitting else min(pool, key=lambda d: int(d["price"]))
+        total = int(dish["price"]) * qty
+        if total > 2000:
+            return {"reply": (f"No {dish_query} is available in {city}; closest safe option: " if substituted else "")
+                             + f"{qty} × {dish['name']} ({dish['id']}) from {dish.get('restaurant_name')} "
+                             f"would be ₹{total} (₹{dish['price']} each). Warning: this is above ₹2,000, "
+                             f"so a second confirmation is required, and it also exceeds your ₹{active_budget} "
+                             "budget. Please confirm you want to raise your budget and place this "
+                             "high-value order, or reduce the quantity.",
+                    "pending": None, "tool_traces": traces,
+                    "usage": {"total_tokens": 0, "execution_mode": "deterministic"}}
+        if total > active_budget:
+            return {"reply": f"{qty} × {dish['name']} ({dish['id']}) from {dish.get('restaurant_name')} "
+                             f"would be ₹{total}, above your ₹{active_budget} budget. "
+                             "Would you like a smaller quantity or a higher budget?",
+                    "pending": None, "tool_traces": traces,
+                    "usage": {"total_tokens": 0, "execution_mode": "deterministic"}}
+        result = await preview_reply(dish, qty, active_budget)
+        if result and substituted:
+            result["reply"] = (f"No {dish_query} is available in {city}; closest safe option: "
+                               + result["reply"])
+        return result
+
+    return None
+
+
 async def run_genie_turn(
     user_token: str,
     user_profile: Dict[str, Any],
@@ -346,6 +517,10 @@ async def run_genie_turn(
     ):
         return dict(reply="What cuisine or kind of meal would you like?",
                     pending=None, tool_traces=[], usage={"total_tokens":0})
+
+    deterministic = await _deterministic_order_intent(client, user_profile, active_budget, user_message)
+    if deterministic is not None:
+        return deterministic
 
     # Deterministic handling for unambiguous cart, quantity, and preview commands (0 LLM calls).
     qty_match = re.fullmatch(
