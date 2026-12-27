@@ -124,7 +124,37 @@ async def get_city_weather(city: str = Query(default="Bengaluru")):
                         raise
         except Exception as exc:
             err = last_exc or exc
-            logger.warning("Weather fetch failed city=%s error=%s", norm_city, type(err).__name__)
+            status = getattr(getattr(err, "response", None), "status_code", None)
+            logger.warning("Weather fetch failed city=%s error=%s status=%s", norm_city, type(err).__name__, status)
+            if settings.APP_ENV.lower() != "test" and "open-meteo.com" in settings.WEATHER_API_BASE_URL:
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        wr = await client.get(
+                            f"https://wttr.in/{lat},{lng}",
+                            params={"format": "j1"},
+                            headers={"User-Agent": "TwiggyGenie/1.0"},
+                        )
+                        wr.raise_for_status()
+                        cur = (wr.json().get("current_condition") or [{}])[0]
+                        temp_raw = cur.get("temp_C")
+                        if temp_raw is not None:
+                            temp = float(temp_raw)
+                            wcode = int(cur.get("weatherCode") or 0)
+                            desc = ((cur.get("weatherDesc") or [{}])[0].get("value") or "").lower()
+                            is_rain = wcode in (176, 263, 266, 293, 296, 299, 302, 305, 308, 353, 356, 359, 386, 389) or "rain" in desc or "drizzle" in desc or "thunder" in desc
+                            condition = "Rainy" if is_rain else ("Hot" if temp >= 31 else ("Cool" if temp <= 20 else "Pleasant"))
+                            data = {
+                                "city": norm_city,
+                                "temperature_c": temp,
+                                "weather_code": wcode,
+                                "condition": condition,
+                                "source": "wttr.in",
+                                "stale": False,
+                            }
+                            _WEATHER_CACHE[norm_city] = {"fetched_at": time.monotonic(), "data": data}
+                            return dict(data)
+                except Exception as wexc:
+                    logger.warning("Weather fallback failed city=%s error=%s", norm_city, type(wexc).__name__)
             if cached and (time.monotonic() - cached["fetched_at"]) < _WEATHER_STALE_SECONDS:
                 stale_data = dict(cached["data"])
                 stale_data["stale"] = True
