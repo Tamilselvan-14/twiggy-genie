@@ -45,40 +45,99 @@ def _time_slot_label(hour: int) -> str:
     return "Late Night"
 
 
+_WEATHER_CACHE: dict[str, dict] = {}
+_WEATHER_TTL_SECONDS = 600.0
+_WEATHER_STALE_SECONDS = 3600.0
+_WEATHER_LOCKS: dict[int, dict[str, "asyncio.Lock"]] = {}
+
+
+def reset_weather_cache() -> None:
+    _WEATHER_CACHE.clear()
+    _WEATHER_LOCKS.clear()
+
+
 @router.get("/api/weather")
 async def get_city_weather(city: str = Query(default="Bengaluru")):
+    import asyncio
+    import logging
+    import time
+
     norm_city = normalize_city(city)
-    lat, lng = CITY_FALLBACK_COORDS.get(norm_city, (12.9716, 77.5946))
-    settings = get_settings()
-    url = f"{settings.WEATHER_API_BASE_URL}/v1/forecast"
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            r = await client.get(
-                url,
-                params={"latitude": lat, "longitude": lng, "current_weather": "true"},
-            )
-            r.raise_for_status()
-            cw = r.json().get("current_weather", {})
-            temp = cw.get("temperature")
-            code = cw.get("weathercode", 0)
-            condition = "Rainy" if code in (51, 53, 55, 61, 63, 65, 80, 81, 82, 95) else (
-                "Hot" if temp is not None and temp >= 31 else ("Cool" if temp is not None and temp <= 20 else "Pleasant")
-            )
+    now = time.monotonic()
+    cached = _WEATHER_CACHE.get(norm_city)
+    if cached and (now - cached["fetched_at"]) < _WEATHER_TTL_SECONDS:
+        return dict(cached["data"])
+
+    loop = asyncio.get_running_loop()
+    lock_map = _WEATHER_LOCKS.setdefault(id(loop), {})
+    city_lock = lock_map.setdefault(norm_city, asyncio.Lock())
+
+    async with city_lock:
+        now = time.monotonic()
+        cached = _WEATHER_CACHE.get(norm_city)
+        if cached and (now - cached["fetched_at"]) < _WEATHER_TTL_SECONDS:
+            return dict(cached["data"])
+
+        lat, lng = CITY_FALLBACK_COORDS.get(norm_city, (12.9716, 77.5946))
+        settings = get_settings()
+        url = f"{settings.WEATHER_API_BASE_URL}/v1/forecast"
+        logger = logging.getLogger(__name__)
+        last_exc: Optional[Exception] = None
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                for attempt in range(2):
+                    try:
+                        r = await client.get(
+                            url,
+                            params={"latitude": lat, "longitude": lng, "current_weather": "true"},
+                        )
+                        if r.status_code >= 500 and attempt == 0:
+                            await asyncio.sleep(0.25)
+                            continue
+                        r.raise_for_status()
+                        payload = r.json()
+                        cw = payload.get("current_weather")
+                        if not isinstance(cw, dict) or cw.get("temperature") is None:
+                            raise ValueError("Malformed weather payload")
+                        temp = float(cw["temperature"])
+                        code = int(cw.get("weathercode") or 0)
+                        condition = "Rainy" if code in (51, 53, 55, 61, 63, 65, 80, 81, 82, 95) else (
+                            "Hot" if temp >= 31 else ("Cool" if temp <= 20 else "Pleasant")
+                        )
+                        data = {
+                            "city": norm_city,
+                            "temperature_c": temp,
+                            "weather_code": code,
+                            "condition": condition,
+                            "source": "open-meteo",
+                            "stale": False,
+                        }
+                        _WEATHER_CACHE[norm_city] = {"fetched_at": time.monotonic(), "data": data}
+                        return dict(data)
+                    except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+                        last_exc = exc
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+                            raise
+                        if attempt == 0:
+                            await asyncio.sleep(0.25)
+                            continue
+                        raise
+        except Exception as exc:
+            err = last_exc or exc
+            logger.warning("Weather fetch failed city=%s error=%s", norm_city, type(err).__name__)
+            if cached and (time.monotonic() - cached["fetched_at"]) < _WEATHER_STALE_SECONDS:
+                stale_data = dict(cached["data"])
+                stale_data["stale"] = True
+                stale_data["source"] = "open-meteo-cache"
+                return stale_data
             return {
                 "city": norm_city,
-                "temperature_c": temp,
-                "weather_code": code,
-                "condition": condition,
-                "source": "open-meteo",
+                "temperature_c": None,
+                "weather_code": None,
+                "condition": "Unavailable",
+                "source": "fallback",
+                "stale": False,
             }
-    except Exception:
-        return {
-            "city": norm_city,
-            "temperature_c": None,
-            "weather_code": None,
-            "condition": "Unavailable",
-            "source": "fallback",
-        }
 
 
 @router.get("/api/recommendations")

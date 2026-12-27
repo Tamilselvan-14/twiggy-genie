@@ -2,6 +2,10 @@
 
 A simulated food-ordering service for the AccioJob India AI Open. One FastAPI application serves React, the commerce API, authenticated Streamable HTTP MCP and a LangGraph agent. The supplied catalogue has 120 restaurants and 3,000 dishes across six cities. Images are illustrative. All orders are simulated.
 
+- **Live Deployment**: https://twiggy-genie-gfdi.onrender.com
+- **GitHub Repository**: https://github.com/Tamilselvan-14/twiggy-genie
+- **Public MCP Endpoint**: `https://twiggy-genie-gfdi.onrender.com/mcp` (Streamable HTTP + Bearer token from `POST /api/eval/token`)
+
 ## What to try
 
 - Open the cart and choose **Compare alternatives**. Review the price difference, spice, rating and allergen labels before replacing the full quantity. Failed replacements leave the original cart intact.

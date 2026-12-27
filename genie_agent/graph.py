@@ -230,19 +230,141 @@ async def run_genie_turn(
         return dict(reply="What cuisine or kind of meal would you like?",
                     pending=None, tool_traces=[], usage={"total_tokens":0})
 
-    # A quantity-only follow-up on a fresh conversation with an empty cart needs a dish first.
-    if not history_messages and not pending and re.fullmatch(
-        r"(?:make it (?:two|2|three|3)|double it|two of (?:those|them)|one more|add another)",
+    # Deterministic handling for unambiguous cart, quantity, and preview commands (0 LLM calls).
+    qty_match = re.fullmatch(
+        r"(?:make it (two|2|three|3|one|1)|keep it (?:as |at )?(one|1)|double it)",
         answer,
-    ):
+    )
+    if qty_match:
+        word = (qty_match.group(1) or qty_match.group(2) or "two").lower()
+        target_qty = {"one": 1, "1": 1, "two": 2, "2": 2, "three": 3, "3": 3}.get(word, 2)
         cart_out = await client.call_tool("view_cart", {"budget_override": active_budget})
-        cart_items = (cart_out.get("cart") or {}).get("items") or []
+        cart_data = cart_out.get("cart") or {}
+        cart_items = cart_data.get("items") or []
+        traces = [{"tool": "view_cart", "args": {}, "ok": bool(cart_out.get("ok", True)), "duration_ms": cart_out.get("_duration_ms")}]
+        if not cart_items:
+            if not history_messages and not pending:
+                return dict(
+                    reply="Your cart is currently empty—which dish would you like to order?",
+                    pending=None,
+                    tool_traces=traces,
+                    usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                )
+        elif len(cart_items) == 1:
+            item = cart_items[0]
+            cur_qty = int(item.get("quantity", 1))
+            if target_qty == cur_qty:
+                prev_out = await client.call_tool("preview_order", {"budget_override": active_budget})
+                traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")), "error_code": prev_out.get("error_code"), "duration_ms": prev_out.get("_duration_ms")})
+                if prev_out.get("ok"):
+                    prev = prev_out["preview"]
+                    lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+                    reply_text = f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no."
+                    if prev["total_amount"] > 2000:
+                        reply_text += " Above ₹2,000, a second confirmation is required."
+                    return dict(
+                        reply=reply_text,
+                        pending={"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                        tool_traces=traces,
+                        usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                    )
+                return dict(
+                    reply=prev_out.get("message", "Could not preview your cart right now."),
+                    pending=pending,
+                    tool_traces=traces,
+                    usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                )
+            upd_out = await client.call_tool(
+                "update_cart_item",
+                {"dish_id": item["dish_id"], "quantity": target_qty, "budget_override": active_budget},
+            )
+            traces.append({"tool": "update_cart_item", "args": {"dish_id": item["dish_id"], "quantity": target_qty}, "ok": bool(upd_out.get("ok")), "error_code": upd_out.get("error_code"), "duration_ms": upd_out.get("_duration_ms")})
+            if upd_out.get("ok"):
+                prev_out = await client.call_tool("preview_order", {"budget_override": active_budget})
+                traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")), "error_code": prev_out.get("error_code"), "duration_ms": prev_out.get("_duration_ms")})
+                if prev_out.get("ok"):
+                    prev = prev_out["preview"]
+                    lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+                    reply_text = f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no."
+                    if prev["total_amount"] > 2000:
+                        reply_text += " Above ₹2,000, a second confirmation is required."
+                    return dict(
+                        reply=reply_text,
+                        pending={"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                        tool_traces=traces,
+                        usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                    )
+            # Update rejected (e.g. budget exceeded): keep original quantity and preserve valid pending preview.
+            reason = upd_out.get("message") or f"Could not update quantity to {target_qty}."
+            return dict(
+                reply=f"I kept {cur_qty} × {item['dish_name']} (₹{item['line_total']}) in your cart because {reason}",
+                pending=pending,
+                tool_traces=traces,
+                usage={"total_tokens": 0, "execution_mode": "deterministic"},
+            )
+
+    if answer in {"show my cart", "view my cart", "what is in my cart", "what's in my cart", "preview my cart", "preview order", "preview my order"}:
+        want_preview = "preview" in answer
+        cart_out = await client.call_tool("view_cart", {"budget_override": active_budget})
+        cart_data = cart_out.get("cart") or {}
+        cart_items = cart_data.get("items") or []
+        traces = [{"tool": "view_cart", "args": {}, "ok": bool(cart_out.get("ok", True)), "duration_ms": cart_out.get("_duration_ms")}]
         if not cart_items:
             return dict(
-                reply="Your cart is currently empty—which dish would you like to order?",
+                reply="Your cart is currently empty. What would you like to order?",
                 pending=None,
-                tool_traces=[],
-                usage={"total_tokens": 0},
+                tool_traces=traces,
+                usage={"total_tokens": 0, "execution_mode": "deterministic"},
+            )
+        if want_preview:
+            prev_out = await client.call_tool("preview_order", {"budget_override": active_budget})
+            traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")), "error_code": prev_out.get("error_code"), "duration_ms": prev_out.get("_duration_ms")})
+            if prev_out.get("ok"):
+                prev = prev_out["preview"]
+                lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+                reply_text = f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no."
+                if prev["total_amount"] > 2000:
+                    reply_text += " Above ₹2,000, a second confirmation is required."
+                return dict(
+                    reply=reply_text,
+                    pending={"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                    tool_traces=traces,
+                    usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                )
+            return dict(
+                reply=prev_out.get("message", "Could not preview your cart."),
+                pending=pending,
+                tool_traces=traces,
+                usage={"total_tokens": 0, "execution_mode": "deterministic"},
+            )
+        lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in cart_items)
+        return dict(
+            reply=f"Your cart ({cart_data.get('restaurant_name', 'Restaurant')}): {lines}. Total ₹{cart_data.get('total', 0)} (budget ₹{active_budget}).",
+            pending=pending,
+            tool_traces=traces,
+            usage={"total_tokens": 0, "execution_mode": "deterministic"},
+        )
+
+    if answer in {"remove this item", "clear cart", "empty cart"}:
+        cart_out = await client.call_tool("view_cart", {"budget_override": active_budget})
+        cart_items = (cart_out.get("cart") or {}).get("items") or []
+        traces = [{"tool": "view_cart", "args": {}, "ok": bool(cart_out.get("ok", True)), "duration_ms": cart_out.get("_duration_ms")}]
+        if not cart_items:
+            return dict(
+                reply="Your cart is already empty.",
+                pending=None,
+                tool_traces=traces,
+                usage={"total_tokens": 0, "execution_mode": "deterministic"},
+            )
+        if len(cart_items) == 1:
+            item = cart_items[0]
+            upd_out = await client.call_tool("update_cart_item", {"dish_id": item["dish_id"], "quantity": 0, "budget_override": active_budget})
+            traces.append({"tool": "update_cart_item", "args": {"dish_id": item["dish_id"], "quantity": 0}, "ok": bool(upd_out.get("ok")), "duration_ms": upd_out.get("_duration_ms")})
+            return dict(
+                reply=f"Removed {item['dish_name']} from your cart.",
+                pending=None,
+                tool_traces=traces,
+                usage={"total_tokens": 0, "execution_mode": "deterministic"},
             )
 
     turn_started = time.perf_counter()

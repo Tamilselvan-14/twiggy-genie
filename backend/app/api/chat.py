@@ -175,7 +175,8 @@ async def chat_with_genie(
     requested = min(limits) if limits else None
     conv.active_budget = min(profile.default_budget, requested or conv.active_budget or profile.default_budget)
     pending = conv.pending if requested is None else None
-    conv.pending = None
+    if requested is not None:
+        conv.pending = None
     from backend.app.guardrails.normalizers import mentioned_allergens
     text = req.message.casefold()
     avoid = mentioned_allergens(text)
