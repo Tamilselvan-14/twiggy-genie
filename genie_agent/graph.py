@@ -183,8 +183,10 @@ async def _deterministic_search_recovery(
             break
 
     # Only recover when the request expresses at least one concrete food/filter cue.
+    top_rated = bool(re.search(r"\b(top[- ]?rated|best[- ]?rated|highest[- ]?rated|popular|recommend)\b", text))
     has_budget = bool(re.search(r"\b(under|below|max|within|budget)\b|₹", text))
-    if not any([spice_min, max_eta, cuisine, query, has_budget]):
+    has_food_cue = bool(re.search(r"\b(veg(?:etarian)?|jain|egg(?:etarian)?|nonveg|food|dish(?:es)?|meal|lunch|dinner|breakfast|snack)\b", text))
+    if not any([spice_min, max_eta, cuisine, query, has_budget, top_rated, has_food_cue]):
         return None
 
     search_args: Dict[str, Any] = {
@@ -192,6 +194,8 @@ async def _deterministic_search_recovery(
         "max_price": active_budget,
         "limit": 5,
     }
+    if top_rated:
+        search_args["min_rating"] = 4.0
     if max_eta:
         search_args["max_eta"] = max_eta
     if spice_min:
@@ -356,13 +360,41 @@ async def run_genie_turn(
         cart_items = cart_data.get("items") or []
         traces = [{"tool": "view_cart", "args": {}, "ok": bool(cart_out.get("ok", True)), "duration_ms": cart_out.get("_duration_ms")}]
         if not cart_items:
-            if not history_messages and not pending:
+            prev_ids = re.findall(r"\b(D\d{4})\b", previous.get("content", ""))
+            if len(prev_ids) == 1 and previous.get("role") == "assistant":
+                did = prev_ids[0]
+                add_out = await client.call_tool(
+                    "add_to_cart",
+                    {"dish_id": did, "quantity": target_qty, "budget_override": active_budget},
+                )
+                traces.append({"tool": "add_to_cart", "args": {"dish_id": did, "quantity": target_qty}, "ok": bool(add_out.get("ok")), "error_code": add_out.get("error_code"), "duration_ms": add_out.get("_duration_ms")})
+                if add_out.get("ok"):
+                    prev_out = await client.call_tool("preview_order", {"budget_override": active_budget})
+                    traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")), "duration_ms": prev_out.get("_duration_ms")})
+                    if prev_out.get("ok"):
+                        prev = prev_out["preview"]
+                        lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+                        reply_text = f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no."
+                        if prev["total_amount"] > 2000:
+                            reply_text += " Above ₹2,000, a second confirmation is required."
+                        return dict(
+                            reply=reply_text,
+                            pending={"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                            tool_traces=traces,
+                            usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                        )
                 return dict(
-                    reply="Your cart is currently empty—which dish would you like to order?",
-                    pending=None,
+                    reply=f"I couldn't add {target_qty} × {did}: {add_out.get('message', 'budget or profile limit reached.')} Would you like me to add 1 instead?",
+                    pending=pending,
                     tool_traces=traces,
                     usage={"total_tokens": 0, "execution_mode": "deterministic"},
                 )
+            return dict(
+                reply="Your cart is currently empty—which dish would you like to order?",
+                pending=None,
+                tool_traces=traces,
+                usage={"total_tokens": 0, "execution_mode": "deterministic"},
+            )
         elif len(cart_items) == 1:
             item = cart_items[0]
             cur_qty = int(item.get("quantity", 1))
@@ -457,6 +489,22 @@ async def run_genie_turn(
             tool_traces=traces,
             usage={"total_tokens": 0, "execution_mode": "deterministic"},
         )
+
+    if answer in {"track my order", "track latest order", "track my latest order", "where is my order"}:
+        ord_ids = []
+        for m in reversed(history_messages[-6:]):
+            ord_ids.extend(re.findall(r"\b(ORD-[A-Za-z0-9-]+)\b", m.get("content", "")))
+        if ord_ids:
+            t_out = await client.call_tool("track_order", {"order_id": ord_ids[0]})
+            traces = [{"tool": "track_order", "args": {"order_id": ord_ids[0]}, "ok": bool(t_out.get("ok")), "duration_ms": t_out.get("_duration_ms")}]
+            if t_out.get("ok"):
+                o = t_out["order"]
+                return dict(
+                    reply=f"Order {o['id']} ({o.get('restaurant_name', 'Restaurant')}) is currently **{o['status']}** (Total ₹{o['total_amount']}).",
+                    pending=pending,
+                    tool_traces=traces,
+                    usage={"total_tokens": 0, "execution_mode": "deterministic"},
+                )
 
     if answer in {"remove this item", "clear cart", "empty cart"}:
         cart_out = await client.call_tool("view_cart", {"budget_override": active_budget})
@@ -767,6 +815,27 @@ async def run_genie_turn(
             break
         except GenieAgentError as exc:
             if not final_state and "invalid or unauthorized" not in str(exc).lower():
+                if user_message.startswith("Yes to the proposed cart edit only"):
+                    prev_ids = re.findall(r"\b(D\d{4})\b", previous.get("content", ""))
+                    if prev_ids:
+                        did = prev_ids[0]
+                        add_out = await mcp_client.call_tool("add_to_cart", {"dish_id": did, "quantity": 1, "budget_override": active_budget})
+                        traces = [{"tool": "add_to_cart", "args": {"dish_id": did, "quantity": 1}, "ok": bool(add_out.get("ok")), "duration_ms": add_out.get("_duration_ms")}]
+                        if add_out.get("ok"):
+                            prev_out = await mcp_client.call_tool("preview_order", {"budget_override": active_budget})
+                            traces.append({"tool": "preview_order", "args": {}, "ok": bool(prev_out.get("ok")), "duration_ms": prev_out.get("_duration_ms")})
+                            if prev_out.get("ok"):
+                                prev = prev_out["preview"]
+                                lines = ", ".join(f"{i['quantity']} × {i['dish_name']} (₹{i['line_total']})" for i in prev["items"])
+                                reply_text = f"{prev['restaurant_name']} · {lines}. Total ₹{prev['total_amount']} · ETA {prev['eta_minutes']} min. Place this simulated order? Reply yes or no."
+                                if prev["total_amount"] > 2000:
+                                    reply_text += " Above ₹2,000, a second confirmation is required."
+                                return {
+                                    "pending": {"id": prev["confirmation_id"], "amount": prev["total_amount"]},
+                                    "reply": reply_text,
+                                    "tool_traces": traces,
+                                    "usage": {"last_provider": "deterministic", "execution_mode": "deterministic_recovery", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                                }
                 recovered = await _deterministic_search_recovery(mcp_client, user_profile, active_budget, user_message)
                 if recovered is not None:
                     return recovered
